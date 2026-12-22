@@ -1,0 +1,596 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+  <title>虛式・茈（手勢特效 V2）</title>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: #050508;
+      color: #fff;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang TC", "Microsoft JhengHei", sans-serif;
+      overflow: hidden;
+      width: 100vw;
+      height: 100vh;
+    }
+    #stage {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+    }
+    #video {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }
+    #canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+    }
+    #ui {
+      position: absolute;
+      top: 12px;
+      left: 12px;
+      right: 12px;
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 8px;
+      pointer-events: none;
+      z-index: 10;
+    }
+    .panel {
+      background: rgba(10, 10, 18, 0.72);
+      border: 1px solid rgba(255, 255, 255, 0.2);
+      backdrop-filter: blur(8px);
+      border-radius: 12px;
+      padding: 8px 12px;
+      pointer-events: auto;
+    }
+    #statusBadge {
+      font-size: 14px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: #888;
+      box-shadow: 0 0 8px #888;
+    }
+    #hint {
+      font-size: 11px;
+      color: rgba(255, 255, 255, 0.8);
+      margin-top: 4px;
+      line-height: 1.4;
+    }
+    .btn-group {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    button {
+      background: rgba(255, 255, 255, 0.14);
+      color: #fff;
+      border: 1px solid rgba(255, 255, 255, 0.28);
+      border-radius: 8px;
+      padding: 7px 10px;
+      font-size: 12px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    button:active {
+      background: rgba(255, 255, 255, 0.3);
+    }
+    #loading {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      background: rgba(5, 5, 10, 0.92);
+      z-index: 20;
+      gap: 10px;
+      font-size: 15px;
+      text-align: center;
+      padding: 20px;
+    }
+  </style>
+</head>
+<body>
+  <div id="stage">
+    <video id="video" playsinline muted autoplay></video>
+    <canvas id="canvas"></canvas>
+
+    <div id="ui">
+      <div class="panel" style="max-width: 68%;">
+        <div id="statusBadge">
+          <span class="dot" id="statusDot"></span>
+          <span id="statusText">待機中</span>
+        </div>
+        <div id="hint">
+          食指：紅球｜中指：藍球（同時存在自動旋轉）<br />
+          雙指交叉：融合紫球「茈」<br />
+          大拇指彈中指：發射 → 隨機爆炸 → 黑洞
+        </div>
+      </div>
+      <div class="panel btn-group">
+        <button id="switchCamBtn">切換前/後鏡頭</button>
+        <button id="toggleSkeleton">骨架：關</button>
+        <button id="resetBtn">重置</button>
+      </div>
+    </div>
+
+    <div id="loading">
+      <div>正在啟動攝影機與手部追蹤...</div>
+      <div style="font-size:12px; color:#aaa;">請允許瀏覽器使用攝影機權限</div>
+    </div>
+  </div>
+
+  <script>
+    const videoEl = document.getElementById('video');
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d');
+    const statusText = document.getElementById('statusText');
+    const statusDot = document.getElementById('statusDot');
+    const switchCamBtn = document.getElementById('switchCamBtn');
+    const toggleSkeletonBtn = document.getElementById('toggleSkeleton');
+    const resetBtn = document.getElementById('resetBtn');
+    const loadingEl = document.getElementById('loading');
+
+    let useFrontCamera = false; // 預設後鏡頭
+    let showSkeleton = false;
+    let currentStream = null;
+    let latestResults = null;
+
+    // 狀態變數（紅球、藍球一旦出現就會鎖定保留，不會互相覆蓋消失）
+    let hasRed = false;
+    let hasBlue = false;
+    let isPurple = false;
+    let phase = 'COLLECT'; // COLLECT | PURPLE | FLYING | EXPLODE | BLACKHOLE
+
+    let anchor = { x: window.innerWidth / 2, y: window.innerHeight / 2 };
+    let redPos = { x: 0, y: 0 };
+    let bluePos = { x: 0, y: 0 };
+    let orbitAngle = 0;
+
+    // 彈指偵測（大拇指指尖 4 與中指指尖 12 先靠近再彈開）
+    let thumbMiddlePinched = false;
+    let pinchFrames = 0;
+
+    // 發射、爆炸、黑洞
+    let projectile = { x: 0, y: 0, tx: 0, ty: 0 };
+    let effectTimer = 0;
+    let impactFrames = 0;
+    let shakePower = 0;
+    const particles = [];
+
+    function resetAll() {
+      hasRed = false;
+      hasBlue = false;
+      isPurple = false;
+      phase = 'COLLECT';
+      thumbMiddlePinched = false;
+      pinchFrames = 0;
+      effectTimer = 0;
+      impactFrames = 0;
+      shakePower = 0;
+      particles.length = 0;
+    }
+
+    resetBtn.addEventListener('click', resetAll);
+
+    toggleSkeletonBtn.addEventListener('click', () => {
+      showSkeleton = !showSkeleton;
+      toggleSkeletonBtn.textContent = `骨架：${showSkeleton ? '開' : '關'}`;
+    });
+
+    switchCamBtn.addEventListener('click', async () => {
+      useFrontCamera = !useFrontCamera;
+      await startCamera();
+    });
+
+    function resize() {
+      canvas.width = window.innerWidth;
+      canvas.height = window.innerHeight;
+    }
+    window.addEventListener('resize', resize);
+    resize();
+
+    function setStatus(text, color) {
+      statusText.textContent = text;
+      statusDot.style.background = color;
+      statusDot.style.boxShadow = `0 0 10px ${color}`;
+    }
+
+    // 轉換座標（前鏡頭鏡像，後鏡頭不鏡像）
+    function toCanvas(pt) {
+      return {
+        x: useFrontCamera ? (1 - pt.x) * canvas.width : pt.x * canvas.width,
+        y: pt.y * canvas.height
+      };
+    }
+
+    function dist(a, b) {
+      return Math.hypot(a.x - b.x, a.y - b.y);
+    }
+
+    // 判斷單指伸直（使用指尖與指根相對手腕距離，比單純比 y 座標更準，適合各種手勢角度）
+    function isExtended(lm, tip, pip) {
+      return dist(lm[tip], lm[0]) > dist(lm[pip], lm[0]) * 1.12;
+    }
+
+    function spawnParticles(x, y, color, count = 2, speed = 2.5) {
+      for (let i = 0; i < count; i++) {
+        const a = Math.random() * Math.PI * 2;
+        const v = (Math.random() * 0.8 + 0.2) * speed;
+        particles.push({
+          x,
+          y,
+          vx: Math.cos(a) * v,
+          vy: Math.sin(a) * v,
+          life: 1,
+          decay: Math.random() * 0.03 + 0.015,
+          size: Math.random() * 3.5 + 1.5,
+          color
+        });
+      }
+    }
+
+    function drawOrb(x, y, r, inner, outer, glow) {
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      const g = ctx.createRadialGradient(x, y, r * 0.08, x, y, r * 2.2);
+      g.addColorStop(0, inner);
+      g.addColorStop(0.35, outer);
+      g.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(x, y, r * 2.2, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.shadowBlur = r * 1.3;
+      ctx.shadowColor = glow;
+      ctx.fillStyle = inner;
+      ctx.beginPath();
+      ctx.arc(x, y, r * 0.52, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    function drawLightning(x1, y1, x2, y2, color) {
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2.2;
+      ctx.shadowBlur = 12;
+      ctx.shadowColor = color;
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      const steps = 6;
+      for (let i = 1; i < steps; i++) {
+        const t = i / steps;
+        ctx.lineTo(
+          x1 + (x2 - x1) * t + (Math.random() - 0.5) * 24,
+          y1 + (y2 - y1) * t + (Math.random() - 0.5) * 24
+        );
+      }
+      ctx.lineTo(x2, y2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    function drawBlackHole(x, y, t) {
+      ctx.save();
+      // 吸積盤旋渦光環
+      ctx.globalCompositeOperation = 'lighter';
+      for (let i = 0; i < 4; i++) {
+        const r = 52 + i * 18 + Math.sin(t * 0.08 + i) * 5;
+        ctx.strokeStyle = i % 2 === 0 ? 'rgba(185, 80, 255, 0.85)' : 'rgba(255, 220, 255, 0.55)';
+        ctx.lineWidth = 6 - i;
+        ctx.beginPath();
+        ctx.arc(x, y, r, t * (0.04 + i * 0.015), t * (0.04 + i * 0.015) + Math.PI * 1.35);
+        ctx.stroke();
+      }
+
+      // 事件視界（純黑核心）
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.shadowBlur = 30;
+      ctx.shadowColor = '#a828ff';
+      ctx.fillStyle = '#000000';
+      ctx.beginPath();
+      ctx.arc(x, y, 42, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 黑洞邊緣亮圈（Photon ring）
+      ctx.strokeStyle = 'rgba(235, 190, 255, 0.9)';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.arc(x, y, 43, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+
+      // 吸入粒子
+      if (Math.random() < 0.85) {
+        const a = Math.random() * Math.PI * 2;
+        const sr = 160 + Math.random() * 120;
+        const px = x + Math.cos(a) * sr;
+        const py = y + Math.sin(a) * sr;
+        particles.push({
+          x: px,
+          y: py,
+          vx: (x - px) * 0.045,
+          vy: (y - py) * 0.045,
+          life: 1,
+          decay: 0.025,
+          size: Math.random() * 3 + 1.5,
+          color: Math.random() > 0.4 ? '#c45cff' : '#ffffff'
+        });
+      }
+    }
+
+    function drawSkeleton(lm) {
+      const conn = [
+        [0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],
+        [5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],
+        [13,17],[17,18],[18,19],[19,20],[0,17]
+      ];
+      ctx.save();
+      ctx.strokeStyle = 'rgba(0, 255, 200, 0.75)';
+      ctx.lineWidth = 2;
+      for (const [a, b] of conn) {
+        const p1 = toCanvas(lm[a]);
+        const p2 = toCanvas(lm[b]);
+        ctx.beginPath();
+        ctx.moveTo(p1.x, p1.y);
+        ctx.lineTo(p2.x, p2.y);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    function render() {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      ctx.save();
+      if (shakePower > 0.5) {
+        ctx.translate((Math.random() - 0.5) * shakePower, (Math.random() - 0.5) * shakePower);
+        shakePower *= 0.88;
+      }
+
+      const hands = latestResults?.multiHandLandmarks || [];
+      if (showSkeleton) hands.forEach(drawSkeleton);
+
+      const lm = hands[0] || null;
+
+      if (lm) {
+        const indexTip = toCanvas(lm[8]);
+        const middleTip = toCanvas(lm[12]);
+        const thumbTip = toCanvas(lm[4]);
+        const indexUp = isExtended(lm, 8, 6);
+        const middleUp = isExtended(lm, 12, 10);
+        const palmScale = dist(lm[0], lm[9]) || 0.1;
+
+        if (phase === 'COLLECT') {
+          // 單手伸食指：觸發並鎖定紅球
+          if (indexUp) {
+            hasRed = true;
+            redPos = indexTip;
+            anchor = indexTip;
+          }
+          // 單手伸中指：觸發並鎖定藍球（紅球不會消失）
+          if (middleUp) {
+            hasBlue = true;
+            bluePos = middleTip;
+            anchor = indexUp ? { x: (indexTip.x + middleTip.x) / 2, y: (indexTip.y + middleTip.y) / 2 } : middleTip;
+          }
+
+          // 兩球同時存在且雙指交叉 → 融合紫色球「茈」
+          if (hasRed && hasBlue && indexUp && middleUp) {
+            const fingerDist = dist(lm[8], lm[12]) / palmScale;
+            const crossed = fingerDist < 0.28 || Math.abs(lm[8].x - lm[12].x) < 0.025;
+            if (crossed) {
+              isPurple = true;
+              phase = 'PURPLE';
+              shakePower = 18;
+            }
+          }
+        } else if (phase === 'PURPLE') {
+          // 紫球跟隨手掌中心移動
+          anchor = {
+            x: (indexTip.x + middleTip.x) / 2,
+            y: (indexTip.y + middleTip.y) / 2
+          };
+
+          // 偵測「大拇指彈中指」手勢（先貼合再瞬間彈開）
+          const tmDist = dist(lm[4], lm[12]) / palmScale;
+          if (tmDist < 0.34) {
+            thumbMiddlePinched = true;
+            pinchFrames = 0;
+          } else if (thumbMiddlePinched) {
+            pinchFrames++;
+            if (tmDist > 0.58 && pinchFrames <= 18) {
+              // 觸發發射！飛往畫面上隨機定點
+              phase = 'FLYING';
+              projectile.x = anchor.x;
+              projectile.y = anchor.y;
+              projectile.tx = canvas.width * (0.18 + Math.random() * 0.64);
+              projectile.ty = canvas.height * (0.18 + Math.random() * 0.55);
+              thumbMiddlePinched = false;
+              shakePower = 24;
+            } else if (pinchFrames > 22) {
+              thumbMiddlePinched = false;
+            }
+          }
+        }
+      }
+
+      // 依狀態繪製特效
+      if (phase === 'COLLECT') {
+        if (hasRed && hasBlue) {
+          setStatus('紅藍雙球旋轉中（雙指交叉融合）', '#d166ff');
+          orbitAngle += 0.14;
+          const r = 52;
+          const rx = anchor.x + Math.cos(orbitAngle) * r;
+          const ry = anchor.y + Math.sin(orbitAngle) * r;
+          const bx = anchor.x + Math.cos(orbitAngle + Math.PI) * r;
+          const by = anchor.y + Math.sin(orbitAngle + Math.PI) * r;
+
+          drawLightning(rx, ry, bx, by, 'rgba(220, 120, 255, 0.9)');
+          drawOrb(rx, ry, 28, '#ffecec', 'rgba(255, 45, 45, 0.92)', '#ff2a2a');
+          drawOrb(bx, by, 28, '#ecf6ff', 'rgba(40, 140, 255, 0.92)', '#268bff');
+          spawnParticles(rx, ry, '#ff4d4d', 1, 2);
+          spawnParticles(bx, by, '#4da3ff', 1, 2);
+        } else if (hasRed) {
+          setStatus('紅球「赫」（再伸中指召喚藍球）', '#ff4040');
+          drawOrb(redPos.x, redPos.y, 28, '#ffecec', 'rgba(255, 45, 45, 0.92)', '#ff2a2a');
+          spawnParticles(redPos.x, redPos.y, '#ff4d4d', 1, 1.5);
+        } else if (hasBlue) {
+          setStatus('藍球「蒼」（再伸食指召喚紅球）', '#3399ff');
+          drawOrb(bluePos.x, bluePos.y, 28, '#ecf6ff', 'rgba(40, 140, 255, 0.92)', '#268bff');
+          spawnParticles(bluePos.x, bluePos.y, '#4da3ff', 1, 1.5);
+        } else {
+          setStatus('待機（伸食指紅球／中指藍球）', '#888');
+        }
+      } else if (phase === 'PURPLE') {
+        setStatus(
+          thumbMiddlePinched ? '已蓄力！彈開中指發射！' : '虛式・茈（做出大拇指彈中指發射）',
+          '#c44dff'
+        );
+        const pulse = Math.sin(performance.now() * 0.015) * 9;
+        drawOrb(anchor.x, anchor.y, 58 + pulse, '#fff0ff', 'rgba(180, 40, 255, 0.94)', '#a828ff');
+        spawnParticles(anchor.x, anchor.y, '#d26bff', 3, 3.2);
+      } else if (phase === 'FLYING') {
+        setStatus('虛式・茈 發射中！', '#e288ff');
+        projectile.x += (projectile.tx - projectile.x) * 0.14;
+        projectile.y += (projectile.ty - projectile.y) * 0.14;
+        drawOrb(projectile.x, projectile.y, 52, '#ffffff', 'rgba(190, 50, 255, 0.96)', '#b446ff');
+        spawnParticles(projectile.x, projectile.y, '#d98aff', 5, 4);
+
+        if (dist(projectile, { x: projectile.tx, y: projectile.ty }) < 18) {
+          phase = 'EXPLODE';
+          effectTimer = 0;
+          impactFrames = 3;
+          shakePower = 40;
+          spawnParticles(projectile.tx, projectile.ty, '#e08cff', 45, 9);
+        }
+      } else if (phase === 'EXPLODE') {
+        effectTimer++;
+        setStatus('爆炸！！', '#ff80ff');
+        const ex = projectile.tx;
+        const ey = projectile.ty;
+        drawOrb(ex, ey, 70 + effectTimer * 16, '#ffffff', 'rgba(190, 60, 255, 0.92)', '#b446ff');
+
+        if (impactFrames > 0) {
+          ctx.save();
+          ctx.fillStyle = impactFrames % 2 === 0 ? '#000' : '#fff';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          ctx.fillStyle = impactFrames % 2 === 0 ? '#fff' : '#000';
+          ctx.beginPath();
+          ctx.arc(ex, ey, 110 + (3 - impactFrames) * 80, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+          impactFrames--;
+        }
+
+        if (effectTimer > 22) {
+          phase = 'BLACKHOLE';
+          effectTimer = 0;
+        }
+      } else if (phase === 'BLACKHOLE') {
+        effectTimer++;
+        setStatus('黑洞形成中（點擊重置再玩一次）', '#9d3bff');
+        drawBlackHole(projectile.tx, projectile.ty, effectTimer);
+      }
+
+      // 更新粒子
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      for (let i = particles.length - 1; i >= 0; i--) {
+        const p = particles[i];
+        p.x += p.vx;
+        p.y += p.vy;
+        p.life -= p.decay;
+        if (p.life <= 0) {
+          particles.splice(i, 1);
+          continue;
+        }
+        ctx.globalAlpha = p.life;
+        ctx.fillStyle = p.color;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+
+      ctx.restore();
+      requestAnimationFrame(render);
+    }
+
+    const handsDetector = new Hands({
+      locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+    });
+    handsDetector.setOptions({
+      maxNumHands: 1,
+      modelComplexity: 1,
+      minDetectionConfidence: 0.65,
+      minTrackingConfidence: 0.6
+    });
+    handsDetector.onResults((results) => {
+      latestResults = results;
+    });
+
+    let processing = false;
+    async function processFrame() {
+      if (videoEl.readyState >= 2 && !processing) {
+        processing = true;
+        try {
+          await handsDetector.send({ image: videoEl });
+        } catch (e) {}
+        processing = false;
+      }
+      requestAnimationFrame(processFrame);
+    }
+
+    async function startCamera() {
+      try {
+        if (currentStream) {
+          currentStream.getTracks().forEach((t) => t.stop());
+        }
+        videoEl.style.transform = useFrontCamera ? 'scaleX(-1)' : 'none';
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: useFrontCamera ? 'user' : 'environment',
+            width: { ideal: 1280 },
+            height: { ideal: 720 }
+          },
+          audio: false
+        });
+        currentStream = stream;
+        videoEl.srcObject = stream;
+        await videoEl.play();
+        loadingEl.style.display = 'none';
+      } catch (err) {
+        loadingEl.innerHTML = `<div style="color:#ff6b6b;">無法啟動攝影機：${err.message}</div><div style="font-size:12px;color:#ccc;">請確認已允許攝影機權限，或點右上角切換鏡頭</div>`;
+      }
+    }
+
+    startCamera();
+    requestAnimationFrame(processFrame);
+    requestAnimationFrame(render);
+  </script>
+</body>
+</html>
